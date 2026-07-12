@@ -5,11 +5,11 @@ build/
 generated_pets/
 
 DesktopPetMaker*.spec
-!DesktopPetMaker_v5.spec
+!DesktopPetMaker_v6.spec
 
 dist/*
 !dist/
-!dist/DesktopPetMaker_v5.exe
+!dist/DesktopPetMaker_v6.exe
 
 DesktopPetMaker.config.json
 dist/DesktopPetMaker.config.json

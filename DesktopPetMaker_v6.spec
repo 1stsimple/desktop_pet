@@ -22,7 +22,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='DesktopPetMaker_v5',
+    name='DesktopPetMaker_v6',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

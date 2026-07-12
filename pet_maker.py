@@ -474,8 +474,10 @@ def prepare_pet_image(source: Path, auto_cut: bool, remove_props: bool = True) -
 
 
 PET_TEMPLATE = r'''import os
+import math
 import random
 import sys
+import time
 from pathlib import Path
 from tkinter import Label, Menu, Tk
 
@@ -510,6 +512,7 @@ class SimpleDesktopPet:
         self.animation_running = False
         self.drag_start_x = 0
         self.drag_start_y = 0
+        self.pose_phase = random.random() * math.tau
         self.image = self._load_image()
 
         self.label = Label(self.root, bg=TRANSPARENT_COLOR, borderwidth=0, highlightthickness=0)
@@ -518,6 +521,7 @@ class SimpleDesktopPet:
         self._bind_events()
         self._render()
         self._place_initially()
+        self._schedule_core_idle()
         self._schedule_idle()
         self.root.mainloop()
 
@@ -553,10 +557,123 @@ class SimpleDesktopPet:
         self.root.bind("<Control-Down>", lambda _event: self.shrink_to_icon_size())
         self.root.bind("<Escape>", lambda _event: self.quit())
 
-    def _render(self, squash: float = 1.0, stretch: float = 1.0) -> None:
+    def _segment_body(self, image: Image.Image) -> dict[str, Image.Image]:
+        rgba = image.convert("RGBA")
+        width, height = rgba.size
+        alpha = rgba.getchannel("A")
+        bbox = alpha.getbbox()
+        if not bbox:
+            return {"body": rgba}
+
+        left, top, right, bottom = bbox
+        box_w = max(1, right - left)
+        box_h = max(1, bottom - top)
+        center_x = left + box_w * 0.5
+        parts = {
+            "body": Image.new("RGBA", rgba.size, (255, 255, 255, 0)),
+            "head": Image.new("RGBA", rgba.size, (255, 255, 255, 0)),
+            "left_arm": Image.new("RGBA", rgba.size, (255, 255, 255, 0)),
+            "right_arm": Image.new("RGBA", rgba.size, (255, 255, 255, 0)),
+            "left_leg": Image.new("RGBA", rgba.size, (255, 255, 255, 0)),
+            "right_leg": Image.new("RGBA", rgba.size, (255, 255, 255, 0)),
+        }
+        source = rgba.load()
+        targets = {name: part.load() for name, part in parts.items()}
+
+        for y in range(top, bottom):
+            rel_y = (y - top) / box_h
+            for x in range(left, right):
+                r, g, b, a = source[x, y]
+                if a <= 0:
+                    continue
+                rel_x = (x - left) / box_w
+                if rel_y < 0.34 and 0.16 < rel_x < 0.84:
+                    part = "head"
+                elif rel_y > 0.84 and 0.20 < rel_x < 0.46:
+                    part = "left_leg"
+                elif rel_y > 0.84 and 0.54 <= rel_x < 0.86:
+                    part = "right_leg"
+                elif rel_y > 0.44 and rel_y < 0.82 and rel_x < 0.20:
+                    part = "left_arm"
+                elif rel_y > 0.44 and rel_y < 0.82 and rel_x > 0.80:
+                    part = "right_arm"
+                else:
+                    part = "body"
+                targets[part][x, y] = (r, g, b, a)
+        return parts
+
+    def _rotate_part(self, part: Image.Image, angle: float, anchor: tuple[float, float]) -> tuple[Image.Image, tuple[int, int]]:
+        bbox = part.getchannel("A").getbbox()
+        if not bbox:
+            return part, (0, 0)
+        cropped = part.crop(bbox)
+        local_anchor = (anchor[0] - bbox[0], anchor[1] - bbox[1])
+        pad = max(20, int(max(cropped.size) * 0.35))
+        padded = Image.new("RGBA", (cropped.width + pad * 2, cropped.height + pad * 2), (255, 255, 255, 0))
+        padded.alpha_composite(cropped, (pad, pad))
+        pivot = (local_anchor[0] + pad, local_anchor[1] + pad)
+        rotated = padded.rotate(angle, resample=Image.Resampling.BICUBIC, center=pivot, expand=True)
+        paste_x = int(anchor[0] - pivot[0] - (rotated.width - padded.width) / 2)
+        paste_y = int(anchor[1] - pivot[1] - (rotated.height - padded.height) / 2)
+        return rotated, (paste_x, paste_y)
+
+    def _paste_part(self, canvas: Image.Image, part: Image.Image, offset: tuple[int, int]) -> None:
+        x, y = offset
+        left = max(0, x)
+        top = max(0, y)
+        right = min(canvas.width, x + part.width)
+        bottom = min(canvas.height, y + part.height)
+        if left >= right or top >= bottom:
+            return
+        crop = part.crop((left - x, top - y, right - x, bottom - y))
+        alpha = crop.getchannel("A").point(lambda value: int(value * 0.55))
+        crop.putalpha(alpha)
+        canvas.alpha_composite(crop, (left, top))
+
+    def _articulate_from_core(self, image: Image.Image, core_angle: float, limb_angle: float, head_angle: float) -> Image.Image:
+        rgba = image.convert("RGBA")
+        bbox = rgba.getchannel("A").getbbox()
+        if not bbox:
+            return rgba
+        left, top, right, bottom = bbox
+        box_w = max(1, right - left)
+        box_h = max(1, bottom - top)
+        core = (left + box_w * 0.5, top + box_h * 0.58)
+        parts = self._segment_body(rgba)
+        # Keep the complete character as a base layer, then overlay subtle
+        # core-driven parts. This avoids visible gaps when a single flat image
+        # is approximated as an articulated body.
+        canvas = rgba.copy()
+
+        anchors = {
+            "head": (left + box_w * 0.5, top + box_h * 0.34),
+            "left_arm": (left + box_w * 0.32, top + box_h * 0.44),
+            "right_arm": (left + box_w * 0.68, top + box_h * 0.44),
+            "left_leg": (left + box_w * 0.42, top + box_h * 0.74),
+            "right_leg": (left + box_w * 0.58, top + box_h * 0.74),
+        }
+        angles = {
+            "head": core_angle * 0.55 + head_angle,
+            "left_arm": core_angle * 0.65 - limb_angle,
+            "right_arm": core_angle * 0.65 + limb_angle,
+            "left_leg": core_angle * 0.35 + limb_angle * 0.45,
+            "right_leg": core_angle * 0.35 - limb_angle * 0.45,
+        }
+        for name in ("left_leg", "right_leg", "left_arm", "right_arm"):
+            part, offset = self._rotate_part(parts[name], angles[name], anchors[name])
+            self._paste_part(canvas, part, offset)
+        return canvas
+
+    def _render(self, squash: float = 1.0, stretch: float = 1.0, core_angle: float | None = None, limb_angle: float | None = None, head_angle: float | None = None) -> None:
         image = self.image
         if self.facing_left:
             image = ImageOps.mirror(image)
+        if core_angle is None or limb_angle is None or head_angle is None:
+            phase = time.monotonic() * 2.2 + self.pose_phase
+            core_angle = math.sin(phase) * 1.8
+            limb_angle = math.sin(phase + 0.85) * 3.4
+            head_angle = math.sin(phase + 0.35) * 1.2
+        image = self._articulate_from_core(image, core_angle, limb_angle, head_angle)
         width = max(80, int(image.width * self.scale * stretch))
         height = max(80, int(image.height * self.scale * squash))
         resized = image.resize((width, height), Image.Resampling.LANCZOS)
@@ -616,6 +733,11 @@ class SimpleDesktopPet:
         y = min(max(0, self.root.winfo_y()), max(0, screen_h - self.root.winfo_height()))
         self.root.geometry(f"+{x}+{y}")
 
+    def _schedule_core_idle(self) -> None:
+        if not self.animation_running:
+            self._render()
+        self.root.after(180, self._schedule_core_idle)
+
     def flip(self) -> None:
         self.facing_left = not self.facing_left
         self._render()
@@ -634,7 +756,8 @@ class SimpleDesktopPet:
                 self._render()
                 return
             self.root.geometry(f"+{self.root.winfo_x()}+{original_y + frames[index]}")
-            self._render(0.94 if index == len(frames) - 1 else 1.0)
+            core = [-2.8, 2.6, 1.4, -1.2, 0.0][index]
+            self._render(0.94 if index == len(frames) - 1 else 1.0, core_angle=core, limb_angle=-core * 1.4, head_angle=core * 0.35)
             self.root.after(70, lambda: animate(index + 1))
 
         animate()
@@ -653,7 +776,8 @@ class SimpleDesktopPet:
                 self._render()
                 return
             self.root.geometry(f"+{original_x + offsets[index]}+{self.root.winfo_y()}")
-            self._render(stretch=0.98 if index % 2 else 1.03)
+            core = [-4, 4, -3.5, 3.5, -2, 2, 0][index]
+            self._render(stretch=0.98 if index % 2 else 1.03, core_angle=core, limb_angle=-core * 1.2, head_angle=core * 0.25)
             self.root.after(65, lambda: animate(index + 1))
 
         animate()
@@ -669,7 +793,8 @@ class SimpleDesktopPet:
                 self.animation_running = False
                 self._render()
                 return
-            self._render(squash=squashes[index])
+            core = [0, 1.5, 2.2, -0.8, -1.5, 0][index]
+            self._render(squash=squashes[index], core_angle=core, limb_angle=core * 0.8, head_angle=-core * 1.2)
             self.root.after(80, lambda: animate(index + 1))
 
         animate()
@@ -688,7 +813,8 @@ class SimpleDesktopPet:
                 self._render()
                 return
             self.facing_left = flips[index]
-            self._render(stretch=0.75 if index in (1, 3) else 1.0)
+            core = [0, 4.5, -3.5, 4.5, 0][index]
+            self._render(stretch=0.75 if index in (1, 3) else 1.0, core_angle=core, limb_angle=-core * 0.8, head_angle=core * 0.3)
             self.root.after(95, lambda: animate(index + 1))
 
         animate()
@@ -709,7 +835,8 @@ class SimpleDesktopPet:
                 return
             dx, dy, squash, stretch = steps[index]
             self.root.geometry(f"+{original_x + dx}+{original_y + dy}")
-            self._render(squash=squash, stretch=stretch)
+            core = [-4, 4.5, 3.5, -4.5, 0][index]
+            self._render(squash=squash, stretch=stretch, core_angle=core, limb_angle=-core * 1.35, head_angle=core * 0.25)
             self.root.after(120, lambda: animate(index + 1))
 
         animate()
